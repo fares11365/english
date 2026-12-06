@@ -1,0 +1,598 @@
+//@version=5
+// ═══════════════════════════════════════════════════════════════════════════════
+//  SMC Structure • Zones • Confluence Signals
+// ───────────────────────────────────────────────────────────────────────────────
+//  1) Market structure  : swing pivots, BOS (dashed), MSS / CHoCH (thick solid),
+//                         optional HH / HL / LH / LL labels
+//  2) Zones             : Order Block, FVG, Inverse FVG, Breaker, Mitigation Block
+//  3) Support/Resistance: longer-pivot levels, removed on a close through them
+//  4) Entry signals     : retrace into a trend-aligned zone + rejection candle,
+//                         1-5 star confluence score, Entry / SL / TP, HTF filter
+//  5) Pre-entry alerts  : "approaching zone" and lower-timeframe (5m) confirmation
+//  6) alertcondition()  : every event can be pushed to the TradingView mobile app
+//
+//  NON-REPAINTING
+//  • Every state change (pivots, breaks, zones, levels, signals, alerts) is gated
+//    by barstate.isconfirmed, i.e. it only happens when the chart bar has closed.
+//  • Higher timeframe data uses the safe pattern  expr[1] + lookahead_on, so only
+//    fully closed HTF bars are ever read.
+//  • Lower timeframe confirmation reads closed intrabars with
+//    request.security_lower_tf (evaluated at chart-bar close), or – if the
+//    confirmation TF is higher than the chart – the [1] + lookahead_on pattern.
+// ═══════════════════════════════════════════════════════════════════════════════
+indicator("SMC Structure • Zones • Signals", shorttitle = "SMC-ZS", overlay = true,
+     max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500, max_bars_back = 500)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  INPUTS
+// ═══════════════════════════════════════════════════════════════════════════════
+G_GEN = "General"
+G_MS  = "1) Market structure"
+G_ZN  = "2) Zones"
+G_SR  = "3) Support / Resistance"
+G_SIG = "4) Entry signals"
+G_HTF = "4b) Higher-timeframe filter"
+G_PRE = "5) Pre-entry alerts"
+
+// ── General ────────────────────────────────────────────────────────────────────
+showAll  = input.bool(true, "Show drawings (master switch)", group = G_GEN,
+     tooltip = "Untick to hide every element on the chart. Calculations and alerts keep running.")
+atrLen   = input.int(14, "ATR length", minval = 1, group = G_GEN)
+bullCol  = input.color(#089981, "Bullish", group = G_GEN, inline = "col")
+bearCol  = input.color(#F23645, "Bearish", group = G_GEN, inline = "col")
+neutCol  = input.color(#787B86, "Neutral", group = G_GEN, inline = "col")
+
+// ── 1) Market structure ────────────────────────────────────────────────────────
+swingLen   = input.int(8, "Swing length", minval = 2, maxval = 50, group = G_MS,
+     tooltip = "Bars on each side required to confirm a swing high / low.")
+showBOS    = input.bool(true, "Show BOS (dashed)", group = G_MS)
+showMSS    = input.bool(true, "Show MSS / CHoCH (thick solid)", group = G_MS)
+showSwings = input.bool(false, "Show HH / HL / LH / LL labels", group = G_MS)
+maxStruct  = input.int(30, "Max structure drawings kept", minval = 5, maxval = 100, group = G_MS)
+
+// ── 2) Zones ───────────────────────────────────────────────────────────────────
+useOB      = input.bool(true, "Order Blocks", group = G_ZN, inline = "z1")
+useBRK     = input.bool(true, "Breaker Blocks", group = G_ZN, inline = "z1")
+useFVG     = input.bool(true, "FVG", group = G_ZN, inline = "z2")
+useIFVG    = input.bool(true, "Inverse FVG", group = G_ZN, inline = "z2")
+useMB      = input.bool(true, "Mitigation Blocks", group = G_ZN)
+fvgMinPct  = input.float(0.05, "FVG minimum size (% of price)", minval = 0.0, step = 0.01, group = G_ZN)
+nearOnly   = input.bool(true, "Show only zones near price", group = G_ZN, inline = "near")
+nearATR    = input.float(5.0, "within ATR ×", minval = 0.5, step = 0.5, group = G_ZN, inline = "near")
+maxZones   = input.int(20, "Max active zones", minval = 1, maxval = 100, group = G_ZN,
+     tooltip = "When exceeded, the zone farthest from price is removed.")
+zLblOff    = input.int(3, "Zone label offset (bars right)", minval = 0, maxval = 100, group = G_ZN)
+
+// ── 3) Support / Resistance ────────────────────────────────────────────────────
+showSR     = input.bool(true, "Show Support / Resistance", group = G_SR)
+srLen      = input.int(10, "Pivot length", minval = 2, maxval = 100, group = G_SR)
+srMax      = input.int(6, "Max levels", minval = 1, maxval = 30, group = G_SR)
+srMergeATR = input.float(0.5, "Merge levels closer than ATR ×", minval = 0.0, step = 0.1, group = G_SR,
+     tooltip = "A new level is skipped when an existing level is within this distance (avoids near-duplicates).")
+srLblOff   = input.int(12, "Label offset (bars right)", minval = 0, maxval = 100, group = G_SR)
+supCol     = input.color(#26A69A, "Support", group = G_SR, inline = "src")
+resCol     = input.color(#EF5350, "Resistance", group = G_SR, inline = "src")
+
+// ── 4) Entry signals ───────────────────────────────────────────────────────────
+showSig    = input.bool(true, "Show BUY / SELL signals", group = G_SIG)
+minScore   = input.int(3, "Minimum score (stars)", minval = 1, maxval = 5, group = G_SIG)
+rr         = input.float(2.0, "Risk : Reward", minval = 0.1, step = 0.1, group = G_SIG)
+slBufATR   = input.float(0.25, "SL buffer beyond zone (ATR ×)", minval = 0.0, step = 0.05, group = G_SIG)
+srNearATR  = input.float(1.0, "Near S/R for score (ATR ×)", minval = 0.0, step = 0.1, group = G_SIG)
+onlyLast   = input.bool(false, "Show only the latest signal", group = G_SIG)
+minGap     = input.int(20, "Minimum bars between signals", minval = 0, group = G_SIG)
+sigLen     = input.int(15, "Entry / SL / TP line length (bars)", minval = 2, maxval = 200, group = G_SIG)
+
+// ── 4b) HTF filter ─────────────────────────────────────────────────────────────
+useHTF     = input.bool(true, "Use higher-timeframe filter", group = G_HTF)
+htfTF      = input.timeframe("240", "HTF timeframe", group = G_HTF)
+htfLen     = input.int(50, "HTF EMA length", minval = 1, group = G_HTF,
+     tooltip = "BUY only when the last closed HTF candle is above its EMA, SELL only when below.")
+
+// ── 5) Pre-entry alerts ────────────────────────────────────────────────────────
+approachATR = input.float(1.0, "Approaching distance (ATR ×)", minval = 0.0, step = 0.1, group = G_PRE)
+confTF      = input.timeframe("5", "Confirmation timeframe", group = G_PRE)
+confLen     = input.int(2, "Confirmation sensitivity (micro pivot bars)", minval = 1, maxval = 10, group = G_PRE,
+     tooltip = "Smaller = faster / more sensitive micro swings on the confirmation timeframe.")
+confNearATR = input.float(0.5, "Confirmation: max distance to zone (ATR ×)", minval = 0.0, step = 0.1, group = G_PRE)
+showConf    = input.bool(true, "Show confirmation markers", group = G_PRE)
+
+// Effective visibility flags (master switch AND individual switch)
+showBOSf   = showAll and showBOS
+showMSSf   = showAll and showMSS
+showSwingF = showAll and showSwings
+showSigF   = showAll and showSig
+showConfF  = showAll and showConf
+
+// Zone kinds
+K_OB   = 0
+K_FVG  = 1
+K_IFVG = 2
+K_BRK  = 3
+K_MB   = 4
+
+trackOB  = useOB or useBRK      // OBs are needed to create Breakers
+trackFVG = useFVG or useIFVG    // FVGs are needed to create IFVGs
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  TYPES & STORAGE
+// ═══════════════════════════════════════════════════════════════════════════════
+type Zone
+    box   bx
+    label lb
+    float top
+    float bot
+    int   dir        // 1 = bullish (demand), -1 = bearish (supply)
+    int   kind       // K_OB / K_FVG / K_IFVG / K_BRK / K_MB
+    int   left       // bar_index of the box's left edge
+    int   created    // bar_index when the zone was created
+
+type Level
+    line  ln
+    label lb
+    float price
+    int   dir        // 1 = support, -1 = resistance
+
+var array<Zone>  zones       = array.new<Zone>()
+var array<Level> levels      = array.new<Level>()
+var array<line>  structLines = array.new<line>()
+var array<label> structLbls  = array.new<label>()
+var array<label> swingLbls   = array.new<label>()
+var array<label> confLbls    = array.new<label>()
+var array<line>  sigLines    = array.new<line>()
+var array<label> sigLbls     = array.new<label>()
+
+float atr       = ta.atr(atrLen)
+bool  confirmed = barstate.isconfirmed
+color noCol     = color.new(color.black, 100)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  HELPERS
+// ═══════════════════════════════════════════════════════════════════════════════
+// Push a drawing into a capped FIFO (keeps total drawings inside Pine's limits)
+f_pushLabel(array<label> arr, label lb, int cap) =>
+    arr.push(lb)
+    while arr.size() > cap
+        label.delete(arr.shift())
+
+f_pushLine(array<line> arr, line ln, int cap) =>
+    arr.push(ln)
+    while arr.size() > cap
+        line.delete(arr.shift())
+
+f_kindName(int k) =>
+    k == K_OB ? "OB" : k == K_FVG ? "FVG" : k == K_IFVG ? "IFVG" : k == K_BRK ? "Breaker" : "MB"
+
+// Whether a zone kind is enabled for display AND for signals / alerts
+f_kindOn(int k) =>
+    k == K_OB ? useOB : k == K_FVG ? useFVG : k == K_IFVG ? useIFVG : k == K_BRK ? useBRK : useMB
+
+f_kindTransp(int k) =>
+    k == K_FVG or k == K_IFVG ? 88 : 82
+
+f_kindStyle(int k) =>
+    k == K_FVG or k == K_IFVG ? line.style_dotted : k == K_MB ? line.style_dashed : line.style_solid
+
+// Distance from a price to a zone (0 when inside)
+f_distPrice(float p, float top, float bot) =>
+    p > top ? p - top : p < bot ? bot - p : 0.0
+
+// Distance from the current bar's range to a zone (0 when the bar touches it)
+f_distBar(float top, float bot) =>
+    low > top ? low - top : high < bot ? bot - high : 0.0
+
+f_stars(int n) =>
+    string s = ""
+    for i = 1 to 5
+        s += i <= n ? "★" : "☆"
+    s
+
+f_tfName(string tf) =>
+    int sec = timeframe.in_seconds(tf)
+    sec < 60 ? str.tostring(sec) + "s" : sec < 3600 ? str.tostring(sec / 60) + "m" :
+     sec < 86400 ? str.tostring(sec / 3600) + "H" : str.tostring(sec / 86400) + "D"
+
+f_anyTrue(array<bool> a) =>
+    bool r = false
+    for v in a
+        if v
+            r := true
+            break
+    r
+
+// Create a zone (box + separate name label). Keeps at most `maxZones` zones by
+// removing the one farthest from price.
+f_addZone(float top, float bot, int dir, int kind, int left) =>
+    color c  = dir == 1 ? bullCol : bearCol
+    box   bx = box.new(left, top, bar_index, bot, xloc = xloc.bar_index, extend = extend.right,
+         border_color = color.new(c, 60), border_width = 1, border_style = f_kindStyle(kind),
+         bgcolor = color.new(c, f_kindTransp(kind)))
+    label lb = label.new(bar_index + zLblOff, (top + bot) / 2, (dir == 1 ? "Bull " : "Bear ") + f_kindName(kind),
+         xloc = xloc.bar_index, style = label.style_label_left, color = noCol, textcolor = c, size = size.small)
+    zones.push(Zone.new(bx, lb, top, bot, dir, kind, left, bar_index))
+    if zones.size() > maxZones
+        int   farIdx = 0
+        float farD   = -1.0
+        for [i, z] in zones
+            float d = f_distPrice(close, z.top, z.bot)
+            if d > farD
+                farD   := d
+                farIdx := i
+        Zone old = zones.remove(farIdx)
+        box.delete(old.bx)
+        label.delete(old.lb)
+
+// Order Block search: from the break bar back to the broken swing, find the
+// extreme (lowest low for a bullish break), then the last opposite-colour candle
+// at / before that extreme. Returns the bar offset of the OB candle.
+f_findOB(bool bull, int n) =>
+    int   extIdx = 0
+    float ext    = bull ? low : high
+    for i = 0 to n
+        if bull ? low[i] < ext : high[i] > ext
+            ext    := bull ? low[i] : high[i]
+            extIdx := i
+    int obIdx = extIdx
+    for i = extIdx to n
+        if bull ? close[i] < open[i] : close[i] > open[i]
+            obIdx := i
+            break
+    obIdx
+
+// Support / resistance level with near-duplicate filter and cap
+f_addLevel(float p, int dir, int x1) =>
+    bool dup = false
+    for lv in levels
+        if math.abs(lv.price - p) <= srMergeATR * atr
+            dup := true
+            break
+    if not dup
+        color c  = dir == 1 ? supCol : resCol
+        line  ln = line.new(x1, p, bar_index, p, xloc = xloc.bar_index, extend = extend.right,
+             color = color.new(c, 30), width = 1, style = line.style_solid)
+        label lb = label.new(bar_index + srLblOff, p, (dir == 1 ? "Support " : "Resistance ") + str.tostring(p, format.mintick),
+             xloc = xloc.bar_index, style = label.style_label_left, color = noCol, textcolor = c, size = size.small)
+        levels.push(Level.new(ln, lb, p, dir))
+        if levels.size() > srMax
+            Level old = levels.shift()
+            line.delete(old.ln)
+            label.delete(old.lb)
+
+// Draw a BUY / SELL signal with Entry, SL and TP lines + price labels
+f_drawSignal(bool isBuy, float entry, float sl, float tp, int score) =>
+    if onlyLast
+        while sigLines.size() > 0
+            line.delete(sigLines.pop())
+        while sigLbls.size() > 0
+            label.delete(sigLbls.pop())
+    color c  = isBuy ? bullCol : bearCol
+    int   x2 = bar_index + sigLen
+    sigLbls.push(label.new(bar_index, isBuy ? low : high, (isBuy ? "BUY " : "SELL ") + f_stars(score),
+         yloc = isBuy ? yloc.belowbar : yloc.abovebar, style = isBuy ? label.style_label_up : label.style_label_down,
+         color = c, textcolor = color.white, size = size.small))
+    sigLines.push(line.new(bar_index, entry, x2, entry, color = neutCol, width = 1))
+    sigLines.push(line.new(bar_index, sl, x2, sl, color = bearCol, width = 1, style = line.style_dashed))
+    sigLines.push(line.new(bar_index, tp, x2, tp, color = bullCol, width = 1, style = line.style_dashed))
+    sigLbls.push(label.new(x2, entry, "Entry " + str.tostring(entry, format.mintick), style = label.style_label_left, color = noCol, textcolor = neutCol, size = size.small))
+    sigLbls.push(label.new(x2, sl, "SL " + str.tostring(sl, format.mintick), style = label.style_label_left, color = noCol, textcolor = bearCol, size = size.small))
+    sigLbls.push(label.new(x2, tp, "TP " + str.tostring(tp, format.mintick), style = label.style_label_left, color = noCol, textcolor = bullCol, size = size.small))
+    // keep the last 10 signals (3 lines + 4 labels each)
+    while sigLines.size() > 30
+        line.delete(sigLines.shift())
+    while sigLbls.size() > 40
+        label.delete(sigLbls.shift())
+
+// Micro-structure break on the confirmation timeframe (evaluated in that TF)
+f_micro(int len) =>
+    float mph     = ta.pivothigh(high, len, len)
+    float mpl     = ta.pivotlow(low, len, len)
+    float lastMPH = ta.valuewhen(not na(mph), mph, 0)
+    float lastMPL = ta.valuewhen(not na(mpl), mpl, 0)
+    bool  brkUp   = close > lastMPH and close[1] <= lastMPH
+    bool  brkDn   = close < lastMPL and close[1] >= lastMPL
+    [brkUp, brkDn]
+
+f_microPrev(int len) =>
+    [u, d] = f_micro(len)
+    [u[1], d[1]]
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  OTHER TIMEFRAMES (non-repainting)
+// ═══════════════════════════════════════════════════════════════════════════════
+// HTF trend: last CLOSED HTF candle vs. its EMA
+[htfC, htfE] = request.security(syminfo.tickerid, htfTF, [close[1], ta.ema(close, htfLen)[1]], lookahead = barmerge.lookahead_on)
+bool htfBull = not useHTF or htfC > htfE
+bool htfBear = not useHTF or htfC < htfE
+
+// Confirmation TF
+int    chartSec    = timeframe.in_seconds()
+int    confSec     = timeframe.in_seconds(confTF)
+bool   confIsLower = confSec <= chartSec
+string ltfTF       = confIsLower ? confTF : timeframe.period
+string confName    = f_tfName(confTF)
+
+// a) confirmation TF lower than / equal to chart: scan the closed intrabars
+[ltfUpArr, ltfDnArr] = request.security_lower_tf(syminfo.tickerid, ltfTF, f_micro(confLen))
+// b) confirmation TF higher than chart: last closed confirmation-TF bar
+[ctfUpPrev, ctfDnPrev] = request.security(syminfo.tickerid, confTF, f_microPrev(confLen), lookahead = barmerge.lookahead_on)
+bool newConfBar = ta.change(time(confTF)) != 0
+
+bool ltfUp = confIsLower ? f_anyTrue(ltfUpArr) : (ctfUpPrev and newConfBar)
+bool ltfDn = confIsLower ? f_anyTrue(ltfDnArr) : (ctfDnPrev and newConfBar)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  1) MARKET STRUCTURE
+// ═══════════════════════════════════════════════════════════════════════════════
+float ph = ta.pivothigh(high, swingLen, swingLen)
+float pl = ta.pivotlow(low, swingLen, swingLen)
+
+var float lastHigh    = na
+var int   lastHighBar = na
+var bool  highBroken  = true
+var float lastLow     = na
+var int   lastLowBar  = na
+var bool  lowBroken   = true
+var int   trend       = 0        // 1 bullish, -1 bearish, 0 undefined
+
+bool bullBOS = false
+bool bearBOS = false
+bool bullMSS = false
+bool bearMSS = false
+
+// ── New swing points ───────────────────────────────────────────────────────────
+if confirmed and not na(ph)
+    float prevHigh = lastHigh
+    lastHigh    := ph
+    lastHighBar := bar_index - swingLen
+    highBroken  := false
+    if showSwingF and not na(prevHigh)
+        f_pushLabel(swingLbls, label.new(lastHighBar, ph, ph > prevHigh ? "HH" : "LH", style = label.style_label_down,
+             color = noCol, textcolor = neutCol, size = size.tiny), maxStruct)
+
+if confirmed and not na(pl)
+    float prevLow = lastLow
+    lastLow    := pl
+    lastLowBar := bar_index - swingLen
+    lowBroken  := false
+    if showSwingF and not na(prevLow)
+        f_pushLabel(swingLbls, label.new(lastLowBar, pl, pl > prevLow ? "HL" : "LL", style = label.style_label_up,
+             color = noCol, textcolor = neutCol, size = size.tiny), maxStruct)
+
+// ── Bullish break (close above last swing high) ───────────────────────────────
+if confirmed and not highBroken and not na(lastHigh) and close > lastHigh
+    highBroken := true
+    bool isMSS = trend == -1
+    trend := 1
+    bullMSS := isMSS
+    bullBOS := not isMSS
+    if isMSS ? showMSSf : showBOSf
+        f_pushLine(structLines, line.new(lastHighBar, lastHigh, bar_index, lastHigh, color = bullCol,
+             width = isMSS ? 3 : 1, style = isMSS ? line.style_solid : line.style_dashed), maxStruct)
+        f_pushLabel(structLbls, label.new(math.round((lastHighBar + bar_index) / 2), lastHigh, isMSS ? "MSS" : "BOS",
+             style = label.style_label_down, color = noCol, textcolor = bullCol, size = size.small), maxStruct)
+    int n = math.min(bar_index - lastHighBar, 300)
+    // Bullish Order Block: last bearish candle at the lowest point before the break
+    if trackOB
+        int ob = f_findOB(true, n)
+        f_addZone(high[ob], low[ob], 1, K_OB, bar_index - ob)
+    // Bullish Mitigation Block: candle of the swing high that the MSS broke
+    if isMSS and useMB
+        int mb = bar_index - lastHighBar
+        if mb <= 400
+            f_addZone(high[mb], low[mb], 1, K_MB, lastHighBar)
+
+// ── Bearish break (close below last swing low) ────────────────────────────────
+if confirmed and not lowBroken and not na(lastLow) and close < lastLow
+    lowBroken := true
+    bool isMSS = trend == 1
+    trend := -1
+    bearMSS := isMSS
+    bearBOS := not isMSS
+    if isMSS ? showMSSf : showBOSf
+        f_pushLine(structLines, line.new(lastLowBar, lastLow, bar_index, lastLow, color = bearCol,
+             width = isMSS ? 3 : 1, style = isMSS ? line.style_solid : line.style_dashed), maxStruct)
+        f_pushLabel(structLbls, label.new(math.round((lastLowBar + bar_index) / 2), lastLow, isMSS ? "MSS" : "BOS",
+             style = label.style_label_up, color = noCol, textcolor = bearCol, size = size.small), maxStruct)
+    int n = math.min(bar_index - lastLowBar, 300)
+    // Bearish Order Block: last bullish candle at the highest point before the break
+    if trackOB
+        int ob = f_findOB(false, n)
+        f_addZone(high[ob], low[ob], -1, K_OB, bar_index - ob)
+    // Bearish Mitigation Block: candle of the swing low that the MSS broke
+    if isMSS and useMB
+        int mb = bar_index - lastLowBar
+        if mb <= 400
+            f_addZone(high[mb], low[mb], -1, K_MB, lastLowBar)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  2) ZONES – FVG detection, flips and invalidation
+// ═══════════════════════════════════════════════════════════════════════════════
+if confirmed and trackFVG and bar_index > 2
+    // Bullish FVG: gap between candle-1 high and candle-3 low
+    if low > high[2] and (low - high[2]) / close * 100 >= fvgMinPct
+        f_addZone(low, high[2], 1, K_FVG, bar_index - 2)
+    // Bearish FVG: gap between candle-1 low and candle-3 high
+    if high < low[2] and (low[2] - high) / close * 100 >= fvgMinPct
+        f_addZone(low[2], high, -1, K_FVG, bar_index - 2)
+
+// A close through a zone breaks it:
+//   OB  -> opposite Breaker Block,   FVG -> opposite Inverse FVG,
+//   IFVG / Breaker / MB -> deleted (finally broken)
+if confirmed and zones.size() > 0
+    array<Zone> flips = array.new<Zone>()
+    for i = zones.size() - 1 to 0
+        Zone z = zones.get(i)
+        if z.created < bar_index
+            bool broken = z.dir == 1 ? close < z.bot : close > z.top
+            if broken
+                box.delete(z.bx)
+                label.delete(z.lb)
+                zones.remove(i)
+                if z.kind == K_OB and useBRK
+                    flips.push(Zone.new(na, na, z.top, z.bot, -z.dir, K_BRK, z.left, bar_index))
+                else if z.kind == K_FVG and useIFVG
+                    flips.push(Zone.new(na, na, z.top, z.bot, -z.dir, K_IFVG, z.left, bar_index))
+    // added after the loop so indices stay valid
+    for f in flips
+        f_addZone(f.top, f.bot, f.dir, f.kind, f.left)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  3) SUPPORT / RESISTANCE
+// ═══════════════════════════════════════════════════════════════════════════════
+float sph = ta.pivothigh(high, srLen, srLen)
+float spl = ta.pivotlow(low, srLen, srLen)
+
+if confirmed
+    if levels.size() > 0
+        for i = levels.size() - 1 to 0
+            Level lv = levels.get(i)
+            if (lv.dir == -1 and close > lv.price) or (lv.dir == 1 and close < lv.price)
+                line.delete(lv.ln)
+                label.delete(lv.lb)
+                levels.remove(i)
+    if not na(sph)
+        f_addLevel(sph, -1, bar_index - srLen)
+    if not na(spl)
+        f_addLevel(spl, 1, bar_index - srLen)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  4) SIGNALS  &  5) PRE-ENTRY ALERTS
+// ═══════════════════════════════════════════════════════════════════════════════
+bool buySig       = false
+bool sellSig      = false
+bool approachBull = false
+bool approachBear = false
+bool confBull     = false
+bool confBear     = false
+var int lastSigBar = -1000000
+
+if confirmed
+    array<bool> bullKinds = array.new_bool(5, false)
+    array<bool> bearKinds = array.new_bool(5, false)
+    bool  touchBull    = false
+    bool  touchBear    = false
+    float bullZoneLow  = na      // lowest bottom of touched bullish zones (for SL)
+    float bearZoneHigh = na      // highest top of touched bearish zones (for SL)
+    float minBullDist  = na      // nearest bullish zone below price
+    float minBearDist  = na      // nearest bearish zone above price
+    bool  nearBull     = false
+    bool  nearBear     = false
+
+    for z in zones
+        if f_kindOn(z.kind) and z.created < bar_index
+            float d = f_distBar(z.top, z.bot)
+            if z.dir == 1
+                if d == 0.0
+                    touchBull := true
+                    bullKinds.set(z.kind, true)
+                    bullZoneLow := na(bullZoneLow) ? z.bot : math.min(bullZoneLow, z.bot)
+                else if low > z.top
+                    minBullDist := na(minBullDist) ? d : math.min(minBullDist, d)
+                if d <= confNearATR * atr
+                    nearBull := true
+            else
+                if d == 0.0
+                    touchBear := true
+                    bearKinds.set(z.kind, true)
+                    bearZoneHigh := na(bearZoneHigh) ? z.top : math.max(bearZoneHigh, z.top)
+                else if high < z.bot
+                    minBearDist := na(minBearDist) ? d : math.min(minBearDist, d)
+                if d <= confNearATR * atr
+                    nearBear := true
+
+    // Confluence: number of overlapping zone types + premium/discount + S/R
+    int bullCount = 0
+    int bearCount = 0
+    for k = 0 to 4
+        bullCount += bullKinds.get(k) ? 1 : 0
+        bearCount += bearKinds.get(k) ? 1 : 0
+
+    float eq = not na(lastHigh) and not na(lastLow) ? (lastHigh + lastLow) / 2 : na
+    bool nearSup = false
+    bool nearRes = false
+    for lv in levels
+        if lv.dir == 1 and math.abs(low - lv.price) <= srNearATR * atr
+            nearSup := true
+        if lv.dir == -1 and math.abs(high - lv.price) <= srNearATR * atr
+            nearRes := true
+
+    bool gapOK = bar_index - lastSigBar >= minGap
+
+    // BUY: bullish trend + HTF bullish + retrace into bullish zone + bullish close
+    if trend == 1 and htfBull and touchBull and close > open and gapOK
+        int score = math.min(5, bullCount + (not na(eq) and close < eq ? 1 : 0) + (nearSup ? 1 : 0))
+        if score >= minScore
+            buySig     := true
+            lastSigBar := bar_index
+            float sl = bullZoneLow - slBufATR * atr
+            float tp = close + rr * (close - sl)
+            if showSigF
+                f_drawSignal(true, close, sl, tp, score)
+
+    // SELL: bearish trend + HTF bearish + retrace into bearish zone + bearish close
+    if trend == -1 and htfBear and touchBear and close < open and gapOK
+        int score = math.min(5, bearCount + (not na(eq) and close > eq ? 1 : 0) + (nearRes ? 1 : 0))
+        if score >= minScore
+            sellSig    := true
+            lastSigBar := bar_index
+            float sl = bearZoneHigh + slBufATR * atr
+            float tp = close - rr * (sl - close)
+            if showSigF
+                f_drawSignal(false, close, sl, tp, score)
+
+    // Approaching a trend-aligned zone
+    approachBull := trend == 1 and htfBull and not touchBull and not na(minBullDist) and minBullDist <= approachATR * atr
+    approachBear := trend == -1 and htfBear and not touchBear and not na(minBearDist) and minBearDist <= approachATR * atr
+
+    // Lower-timeframe confirmation near / inside a trend-aligned zone
+    confBull := trend == 1 and htfBull and nearBull and ltfUp
+    confBear := trend == -1 and htfBear and nearBear and ltfDn
+    if showConfF and confBull
+        f_pushLabel(confLbls, label.new(bar_index, low, confName + "✓", yloc = yloc.belowbar, style = label.style_label_up,
+             color = color.new(bullCol, 75), textcolor = bullCol, size = size.tiny), 30)
+    if showConfF and confBear
+        f_pushLabel(confLbls, label.new(bar_index, high, confName + "✓", yloc = yloc.abovebar, style = label.style_label_down,
+             color = color.new(bearCol, 75), textcolor = bearCol, size = size.tiny), 30)
+
+// Edge-triggered "approaching" events (fire once when price enters the band)
+bool approachBullEvt = approachBull and not approachBull[1]
+bool approachBearEvt = approachBear and not approachBear[1]
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  VISIBILITY (applied on the last bar: near-price filter + master switch)
+// ═══════════════════════════════════════════════════════════════════════════════
+if barstate.islast
+    for z in zones
+        bool vis = showAll and f_kindOn(z.kind)
+        if vis and nearOnly
+            vis := f_distPrice(close, z.top, z.bot) <= nearATR * atr
+        color c = z.dir == 1 ? bullCol : bearCol
+        box.set_bgcolor(z.bx, color.new(c, vis ? f_kindTransp(z.kind) : 100))
+        box.set_border_color(z.bx, color.new(c, vis ? 60 : 100))
+        label.set_x(z.lb, bar_index + zLblOff)
+        label.set_textcolor(z.lb, color.new(c, vis ? 0 : 100))
+    for lv in levels
+        bool  vis = showAll and showSR
+        color c  = lv.dir == 1 ? supCol : resCol
+        line.set_color(lv.ln, color.new(c, vis ? 30 : 100))
+        label.set_x(lv.lb, bar_index + srLblOff)
+        label.set_textcolor(lv.lb, color.new(c, vis ? 0 : 100))
+
+// Data-window values (not drawn on the chart)
+plot(trend, "Structure trend (1 / -1)", display = display.data_window)
+plot(htfE, "HTF EMA", display = display.data_window)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  6) ALERTS  (create with "Once Per Bar Close" for strict non-repainting)
+// ═══════════════════════════════════════════════════════════════════════════════
+alertcondition(bullBOS, "Bullish BOS", "{{ticker}} {{interval}}: Bullish BOS @ {{close}}")
+alertcondition(bearBOS, "Bearish BOS", "{{ticker}} {{interval}}: Bearish BOS @ {{close}}")
+alertcondition(bullMSS, "Bullish MSS", "{{ticker}} {{interval}}: Bullish MSS / CHoCH @ {{close}}")
+alertcondition(bearMSS, "Bearish MSS", "{{ticker}} {{interval}}: Bearish MSS / CHoCH @ {{close}}")
+alertcondition(buySig, "BUY signal", "{{ticker}} {{interval}}: BUY signal @ {{close}}")
+alertcondition(sellSig, "SELL signal", "{{ticker}} {{interval}}: SELL signal @ {{close}}")
+alertcondition(approachBullEvt, "Approaching BUY zone", "{{ticker}} {{interval}}: price approaching a bullish zone (possible BUY)")
+alertcondition(approachBearEvt, "Approaching SELL zone", "{{ticker}} {{interval}}: price approaching a bearish zone (possible SELL)")
+alertcondition(confBull, "LTF confirmation BUY", "{{ticker}} {{interval}}: lower-TF bullish confirmation at zone @ {{close}}")
+alertcondition(confBear, "LTF confirmation SELL", "{{ticker}} {{interval}}: lower-TF bearish confirmation at zone @ {{close}}")
+alertcondition(buySig or sellSig, "Any BUY / SELL signal", "{{ticker}} {{interval}}: new signal @ {{close}}")
